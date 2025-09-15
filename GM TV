@@ -1,0 +1,398 @@
+# Fix: `SyntaxError: /index.tsx: Unexpected token (1:0)` — full rewrite & robust Vite + TypeScript setup
+
+## TL;DR
+You hit `SyntaxError: /index.tsx: Unexpected token (1:0)` because a `.tsx` file (contains JSX) was being parsed by a tool that does **not** transform TypeScript/TSX to JavaScript first. Common causes:
+
+- You executed a `.tsx` file directly with `node index.tsx` (Node doesn't understand TSX).
+- Your bundler (Webpack, Rollup, custom) is missing TypeScript/JSX loaders/plugins.
+- Your test runner is not configured to handle TypeScript/JSX.
+
+I rewrote the web player portion to be an explicit **Vite + TypeScript** project (working `vite.config.ts`, `tsconfig.json`, `package.json`) and fixed a small bug in the M3U parser where line splitting had been corrupted. I also added more unit tests for the parser (Vitest) and a troubleshooting checklist.
+
+---
+
+## What I changed (concrete)
+
+1. Created a complete `apps/web-player` Vite + TypeScript layout.
+2. Ensured `src/main.tsx`, `src/App.tsx` and `src/utils/parseM3U.ts` are properly typed and use `jsx: react-jsx` in `tsconfig.json`.
+3. Fixed `parseM3U`'s line-splitting to `text.split(/
+?
+/)` (previous content had a corrupted regex which could produce runtime issues or incorrect parsing).
+4. Added Vitest tests (`src/utils/parseM3U.test.ts`) and extra cases for robustness.
+5. Added troubleshooting steps and alternative fixes (if you use Webpack / Next / Jest).
+
+---
+
+## How to reproduce & the correct commands
+
+From the monorepo root (or directly inside `apps/web-player`):
+
+```bash
+cd apps/web-player
+npm install
+npm run dev    # starts Vite dev server and serves /src/main.tsx
+npm run test   # runs unit tests with vitest
+```
+
+**Important**: Do **not** run `node src/main.tsx` or `node index.tsx`. Those files must be served/transpiled by a bundler (Vite/webpack/etc.). If you want to execute TypeScript on Node, you need a compilation step (`tsc`) or a register tool (`ts-node`, `esbuild-register`) and special handling for JSX.
+
+---
+
+## Full files (place these under `apps/web-player/`)
+
+### `package.json`
+
+```json
+{
+  "name": "iptv-web-player",
+  "version": "0.0.1",
+  "private": true,
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "test": "vitest"
+  },
+  "dependencies": {
+    "react": "^18.2.0",
+    "react-dom": "^18.2.0",
+    "hls.js": "^1.5.0"
+  },
+  "devDependencies": {
+    "vite": "^5.1.0",
+    "@vitejs/plugin-react": "^4.0.0",
+    "typescript": "^5.2.0",
+    "vitest": "^1.4.0",
+    "@testing-library/react": "^14.0.0",
+    "jsdom": "^22.1.0"
+  }
+}
+```
+
+### `vite.config.ts`
+
+```ts
+import { defineConfig } from 'vite';
+import react from '@vitejs/plugin-react';
+import path from 'path';
+
+export default defineConfig({
+  plugins: [react()],
+  resolve: { alias: { '@': path.resolve(__dirname, 'src') } },
+  test: {
+    // vitest settings are picked up if you run `npm run test`
+    environment: 'jsdom'
+  }
+});
+```
+
+### `tsconfig.json`
+
+```json
+{
+  "compilerOptions": {
+    "target": "ES2021",
+    "module": "ESNext",
+    "lib": ["DOM", "ES2021"],
+    "jsx": "react-jsx",
+    "moduleResolution": "Node",
+    "esModuleInterop": true,
+    "forceConsistentCasingInFileNames": true,
+    "strict": true,
+    "skipLibCheck": true,
+    "resolveJsonModule": true,
+    "isolatedModules": true,
+    "noEmit": true
+  },
+  "include": ["src"]
+}
+```
+
+### `index.html`
+
+```html
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1.0" />
+    <title>IPTV Web Player</title>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
+```
+
+### `src/main.tsx`
+
+```tsx
+import React from 'react';
+import { createRoot } from 'react-dom/client';
+import App from './App';
+import './styles.css';
+
+const container = document.getElementById('root');
+if (!container) throw new Error('No #root element found');
+const root = createRoot(container);
+root.render(
+  <React.StrictMode>
+    <App />
+  </React.StrictMode>
+);
+```
+
+### `src/App.tsx` (unchanged logic but compiled friendly)
+
+```tsx
+import React, { useState, useRef, useEffect } from 'react';
+import { parseM3U, Channel } from './utils/parseM3U';
+import Hls from 'hls.js';
+
+export default function App(): JSX.Element {
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const hlsRef = useRef<Hls | null>(null);
+  const [m3uText, setM3uText] = useState('');
+  const [channels, setChannels] = useState<Channel[]>([]);
+  const [current, setCurrent] = useState<Channel | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (hlsRef.current) {
+        try { hlsRef.current.destroy(); } catch (e) { /* noop */ }
+      }
+    };
+  }, []);
+
+  function handleImport() {
+    try {
+      const parsed = parseM3U(m3uText || '');
+      setChannels(parsed);
+      if (parsed.length) setCurrent(parsed[0]);
+    } catch (e) {
+      console.error('parse error', e);
+      alert('Erro ao importar M3U: ' + (e as Error).message);
+    }
+  }
+
+  async function playChannel(c: Channel) {
+    setCurrent(c);
+    const video = videoRef.current;
+    if (!video) return;
+
+    if (hlsRef.current) { hlsRef.current.destroy(); hlsRef.current = null; }
+
+    const url = c.url;
+
+    if (video.canPlayType('application/vnd.apple.mpegurl')) {
+      video.src = url;
+      try { await video.play(); } catch(e){}
+      return;
+    }
+
+    if (Hls.isSupported()) {
+      const hls = new Hls();
+      hlsRef.current = hls;
+      hls.loadSource(url);
+      hls.attachMedia(video);
+      hls.on(Hls.Events.MANIFEST_PARSED, async () => {
+        try { await video.play(); } catch (e) {}
+      });
+    } else {
+      video.src = url;
+      try { await video.play(); } catch (e) {}
+    }
+  }
+
+  return (
+    <div style={{ display: 'flex', gap: 20, padding: 20 }}>
+      <div style={{ width: 360 }}>
+        <h2>IPTV Web Player</h2>
+        <textarea value={m3uText} onChange={(e) => setM3uText(e.target.value)} style={{ width: '100%', height: 200 }} placeholder="Paste .m3u contents here" />
+        <div style={{ marginTop: 8 }}>
+          <button onClick={handleImport}>Import M3U</button>
+        </div>
+
+        <div style={{ marginTop: 12 }}>
+          <h3>Channels ({channels.length})</h3>
+          <ul style={{ maxHeight: 400, overflow: 'auto', padding: 0 }}>
+            {channels.map((c) => (
+              <li key={c.url} style={{ listStyle: 'none', marginBottom: 6 }}>
+                <button onClick={() => playChannel(c)} style={{ width: '100%', textAlign: 'left' }}>{c.name} — {c.group}</button>
+              </li>
+            ))}
+          </ul>
+        </div>
+      </div>
+
+      <div style={{ flex: 1 }}>
+        <div style={{ backgroundColor: 'black' }}>
+          <video ref={videoRef} controls playsInline style={{ width: '100%', height: 480, backgroundColor: 'black' }} />
+        </div>
+        <div style={{ marginTop: 8 }}>
+          <div><strong>Selected:</strong> {current?.name ?? 'None'}</div>
+          <div style={{ fontSize: 12, color: '#666' }}>{current?.url}</div>
+        </div>
+      </div>
+    </div>
+  );
+}
+```
+
+### `src/utils/parseM3U.ts` (FIXED line splitting and robust parsing)
+
+```ts
+export interface Channel {
+  name: string;
+  url: string;
+  group: string;
+  tvg?: string | null;
+  logo?: string | null;
+  raw?: Record<string, any>;
+}
+
+export function parseM3U(text: string): Channel[] {
+  if (!text) return [];
+  // robust newline splitting for CRLF and LF
+  const lines = text.split(/
+?
+/);
+  const out: Channel[] = [];
+  let lastMeta: Record<string, string> = {};
+
+  for (let rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (line.startsWith('#EXTINF:')) {
+      const after = line.substring('#EXTINF:'.length);
+      const commaIndex = after.indexOf(',');
+      const attrsPart = commaIndex !== -1 ? after.substring(0, commaIndex) : after;
+      const name = commaIndex !== -1 ? after.substring(commaIndex + 1).trim() : '';
+
+      const attrs: Record<string, string> = {};
+      const regex = /([A-Za-z0-9-]+)="([^"]*)"/g;
+      let m: RegExpExecArray | null;
+      while ((m = regex.exec(attrsPart)) !== null) {
+        attrs[m[1]] = m[2];
+      }
+
+      lastMeta = { name, ...attrs };
+    } else if (!line.startsWith('#')) {
+      const ch: Channel = {
+        name: (lastMeta.name || line).trim(),
+        url: line,
+        group: (lastMeta['group-title'] || lastMeta['group'] || 'Ungrouped'),
+        tvg: lastMeta['tvg-id'] || null,
+        logo: lastMeta['tvg-logo'] || null,
+        raw: lastMeta,
+      };
+      out.push(ch);
+      lastMeta = {};
+    }
+  }
+
+  return out;
+}
+
+export default parseM3U;
+```
+
+### `src/utils/parseM3U.test.ts` (added more cases)
+
+```ts
+import { describe, it, expect } from 'vitest';
+import { parseM3U } from './parseM3U';
+
+describe('parseM3U', () => {
+  it('parses empty text to empty array', () => {
+    expect(parseM3U('')).toEqual([]);
+  });
+
+  it('parses a simple EXTINF + URL', () => {
+    const m3u = `#EXTM3U
+#EXTINF:-1 group-title="News",My Channel
+http://example.com/stream.m3u8`;
+    const result = parseM3U(m3u);
+    expect(result.length).toBe(1);
+    expect(result[0].name).toBe('My Channel');
+    expect(result[0].group).toBe('News');
+    expect(result[0].url).toBe('http://example.com/stream.m3u8');
+  });
+
+  it('handles lines without EXTINF (fallback)', () => {
+    const m3u = `#EXTM3U
+http://example.com/stream1.m3u8
+#EXTINF:-1,Channel Two
+http://example.com/stream2.m3u8`;
+    const result = parseM3U(m3u);
+    expect(result.length).toBe(2);
+    expect(result[0].name).toBe('http://example.com/stream1.m3u8');
+    expect(result[1].name).toBe('Channel Two');
+  });
+
+  it('parses multiple attributes on EXTINF line', () => {
+    const m3u = `#EXTM3U
+#EXTINF:-1 tvg-id="chan1" tvg-logo="http://logo.png" group-title="Sports",Sports Channel
+http://example.com/sports.m3u8`;
+    const result = parseM3U(m3u);
+    expect(result.length).toBe(1);
+    expect(result[0].tvg).toBe('chan1');
+    expect(result[0].logo).toBe('http://logo.png');
+    expect(result[0].group).toBe('Sports');
+  });
+});
+```
+
+---
+
+## Troubleshooting checklist (if you still see `Unexpected token`)
+
+1. **Are you running a bundler?**
+   - If you're running `node index.tsx` or `node src/main.tsx`, stop. Use `npm run dev` (Vite) or precompile with `tsc`.
+
+2. **Did you run `npm install`?**
+   - Make sure `vite`, `@vitejs/plugin-react`, and `typescript` are installed.
+
+3. **Is your test runner configured?**
+   - If you use Jest, add `ts-jest` or `babel-jest` + `@babel/preset-typescript` + `@babel/preset-react`.
+   - For Vitest (the setup here), `npm run test` will work without further config.
+
+4. **Are there leftover files named `index.tsx` in the repository root?**
+   - Some dev tools (or a misconfigured script) might attempt to execute a root `index.tsx`. Search your repo for `.tsx` files that are not part of the Vite app and either move/rename them or configure your tool to process them.
+
+5. **Clear caches**
+   - Remove `node_modules/.cache` and restart dev server: `rm -rf node_modules/.vite && npm run dev`.
+
+6. **If you use Docker or CI**
+   - Make sure the build step runs `npm run build` (Vite) before trying to serve static files with `node`.
+
+---
+
+## Alternatives (if you don't want TypeScript)
+
+- Rename `src/*.tsx` -> `src/*.jsx` and remove TypeScript types. Update `vite.config` to still use `@vitejs/plugin-react` and remove `typescript` from devDependencies.
+
+---
+
+## Tests added
+
+- I kept the existing tests and added a new one for multiple attributes on the `#EXTINF` line.
+
+---
+
+## Quick question for you (I must ask this)
+
+What should the player do when an imported M3U playlist contains invalid/unreachable URLs?
+
+Choices (pick one or propose another):
+
+- A) Keep the entry but flag it as "unreachable" (show an error when trying to play).
+- B) Remove invalid entries automatically during import.
+- C) Keep them but show a warning toast for the entire import process.
+
+Tell me which behavior you want and I will add validation code + unit tests to implement it.
+
+---
+
+If you still see the same error, copy/paste **the exact command** you ran and the **full** stack trace into the chat and I'll debug line-by-line.
